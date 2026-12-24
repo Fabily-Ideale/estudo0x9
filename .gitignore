@@ -1,0 +1,10 @@
+.claude/
+.env
+.venv/
+__pycache__/
+/saida/
+/contexto*.md
+!/contexto.exemplo.md
+/*.csv
+/*.tsv
+/*.xlsx
