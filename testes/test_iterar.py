@@ -109,6 +109,63 @@ class TestePlanilha(CasoBase):
         self.assertEqual(iterar.ler_planilha(caminho)[0].campos, (("id", "a"), ("quantidade", "2")))
 
 
+class TesteContexto(CasoBase):
+    def preencher(self, contexto: str) -> str:
+        return iterar.preencher_contexto(contexto, iterar.ler_planilha(self.planilha)[0])
+
+    def test_preenche_valor_e_nome_de_arquivo(self) -> None:
+        self.escrever("Serviço,Preço: final,vazio\nCâmeras & Cabos (Hora),10,\n")
+        self.assertEqual(
+            self.preencher("{{Serviço}}|{{ serviço : arquivo }}.png|{{Preço: final}}|{{vazio}}|{{vazio:arquivo}}"),
+            "Câmeras & Cabos (Hora)|cameras_cabos_hora.png|10||linha_0002",
+        )
+
+    def test_nome_de_arquivo_seguro(self) -> None:
+        casos = (("../../fora", "fora"), ("???", "linha_0002"), ("CON", "arquivo_con"), ("Тест", "тест"))
+        for valor, esperado in casos:
+            with self.subTest(valor=valor):
+                self.escrever(f"nome,b\n{valor},x\n")
+                self.assertEqual(self.preencher("{{nome:arquivo}}"), esperado)
+
+    def test_mantem_literal_e_nao_expande_celulas(self) -> None:
+        self.escrever("nome,outro\n{{outro}},x\n")
+        self.assertEqual(self.preencher(r"\{{nome}} {{nome}} {unico} {{}}"), "{{nome}} {{outro}} {unico} {{}}")
+
+    def test_campo_desconhecido_falha_antes_de_chamar(self) -> None:
+        self.escrever("nome\na\n")
+        for campo in ("{{TITULO}}", "{{nome:outro}}", "{{TITULO:arquivo}}"):
+            with self.subTest(campo=campo):
+                self.contexto.write_text(f"Use {campo}", encoding="utf-8")
+                codigo, _, erros = self.rodar()
+                self.assertEqual(codigo, 2)
+                self.assertIn(campo, erros)
+        self.assertEqual(self.chamadas(), 0)
+
+
+class TesteExigencia(CasoBase):
+    def test_linha_sem_arquivo_vira_erro_e_continua_pendente(self) -> None:
+        self.escrever("id,acao\na,arquivo\nb,ok\n")
+        opcoes = ("--exigir-arquivo", "*.BIN", "--tentativas", "1")
+        self.assertEqual(self.rodar(*opcoes)[0], 1)
+        situacoes = {registro["linha"]: registro["situacao"] for registro in self.controle()}
+        self.assertEqual(situacoes, {"a": "concluida", "b": "erro"})
+        self.assertIn("*.BIN", (self.raiz / "linhas" / "b" / "avisos.txt").read_text(encoding="utf-8"))
+        self.rodar(*opcoes)
+        self.assertEqual(self.chamadas(), 3)
+
+    def test_padrao_diferente_nao_atende(self) -> None:
+        self.escrever("id,acao\na,arquivo\n")
+        self.assertEqual(self.rodar("--exigir-arquivo", "*.png", "--tentativas", "1")[0], 1)
+
+    def test_reabre_concluida_sem_arquivo_e_preserva_resposta(self) -> None:
+        self.escrever("id,acao\na,arquivo\nb,ok\n")
+        self.assertEqual(self.rodar()[0], 0)
+        self.assertEqual(self.rodar("--exigir-arquivo", "*.bin", "--tentativas", "1")[0], 1)
+        self.assertEqual(self.chamadas(), 3)
+        anterior = next((self.raiz / "anteriores").iterdir())
+        self.assertTrue((anterior / "resposta.txt").is_file())
+
+
 class TesteExecucao(CasoBase):
     def test_grava_resposta_e_retoma_sem_repetir(self) -> None:
         self.escrever('id,texto\na,"ação ""x"" 100% & <y>"\nb,dois\n')

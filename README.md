@@ -36,6 +36,19 @@ Executa `agy -p` uma vez para cada linha de uma planilha, sempre com o mesmo con
 
 O `contexto.md` é inserido no início de todos os prompts. Ele é ignorado pelo git porque muda de pessoa para pessoa. Para manter vários, crie arquivos como `contexto_resumos.md` e use `--contexto contexto_resumos.md`.
 
+### Campos da planilha no contexto
+
+Os dados da linha são sempre acrescentados ao fim do prompt. Para usar um valor em um ponto específico do contexto, escreva o nome da coluna entre chaves duplas:
+
+| Campo | Resultado para a célula `Câmeras de segurança` |
+|---|---|
+| `{{nome}}` | `Câmeras de segurança` |
+| `{{nome:arquivo}}` | `cameras_de_seguranca` |
+
+O formato `:arquivo` serve para definir nomes de arquivos, por exemplo: "salve a imagem como `{{nome:arquivo}}.png`". Se a célula estiver vazia, ele usa o nome da pasta da linha.
+
+Um campo que não corresponda a nenhuma coluna gera erro antes da primeira chamada. Para manter chaves duplas como texto, use uma barra invertida: `\{{texto}}`.
+
 Não coloque senhas nem chaves no contexto: todo o conteúdo é enviado ao modelo.
 
 ## Resultados
@@ -54,6 +67,16 @@ saida/<planilha>/
 Repetir o mesmo comando continua de onde parou. São executadas novamente as linhas com erro e aquelas em que os dados, o contexto, o modelo ou os argumentos extras mudaram. Para refazer uma linha concluída, apague a pasta dela em `linhas/`.
 
 A situação `concluida_com_aviso` indica que o `agy` terminou, mas emitiu algum diagnóstico, como uma ferramenta negada por falta de permissão. Essas linhas não são refeitas automaticamente; confira o `avisos.txt`.
+
+## Tarefas que geram arquivos
+
+Por padrão, uma linha é concluída quando o `agy` termina com sucesso e devolve texto ou arquivo. Se a tarefa precisa criar um arquivo, informe o padrão do nome:
+
+```
+python iterar.py planilha.csv --exigir-arquivo "*.png"
+```
+
+A linha sem arquivo nesse padrão é registrada como erro, passa por novas tentativas e continua pendente. Isso inclui linhas concluídas antes sem a opção. É verificada a existência de um arquivo não vazio, não a qualidade do conteúdo.
 
 ## Reunir os artefatos
 
@@ -87,6 +110,7 @@ Os originais em `saida/` não são alterados. Entram somente as linhas concluíd
 | `--tempo-limite` | 300 | segundos por chamada |
 | `--tentativas` | 3 | tentativas por linha, com espera crescente |
 | `--max-falhas` | 5 | linhas com erro em sequência até parar; 0 desativa |
+| `--exigir-arquivo` | | padrão de arquivo que cada linha precisa criar |
 | `--limite` | todas | máximo de linhas pendentes nesta execução |
 | `--simular` | | mostra os prompts sem chamar o `agy` |
 

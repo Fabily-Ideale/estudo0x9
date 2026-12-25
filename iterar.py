@@ -14,11 +14,13 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import zipfile
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime
+from fnmatch import fnmatch
 from itertools import islice
 from pathlib import Path
 
@@ -29,6 +31,8 @@ ERRO = "erro"
 MARCADOR = "assinatura.txt"
 AMOSTRA_DELIMITADOR = 50
 DELIMITADORES = (",", ";", "\t")
+CAMPO_CONTEXTO = re.compile(r"(\\?)\{\{([^{}\n]+)\}\}")
+FORMATO_ARQUIVO = "arquivo"
 NOMES_RESERVADOS = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)", re.IGNORECASE)
 LIMITE_COMANDO_WINDOWS = 32_766
 LIMITE_ARGUMENTO_POSIX = 131_071
@@ -46,6 +50,7 @@ class Linha:
     nome: str
     numero: int
     campos: tuple[tuple[str, str], ...]
+    colunas: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -119,6 +124,13 @@ def nome_pasta(identificador: str, numero: int) -> str:
     return f"id_{nome}" if NOMES_RESERVADOS.fullmatch(nome) else nome
 
 
+def nome_arquivo(texto: str, linha: Linha) -> str:
+    decomposto = unicodedata.normalize("NFKD", texto.casefold())
+    sem_acentos = "".join(letra for letra in decomposto if not unicodedata.combining(letra))
+    nome = re.sub(r"[\W_]+", "_", sem_acentos).strip("_")[:80].rstrip("_") or linha.nome
+    return f"arquivo_{nome}" if NOMES_RESERVADOS.fullmatch(nome) else nome
+
+
 def ler_planilha(caminho: Path) -> list[Linha]:
     if not caminho.is_file():
         raise ErroUso(f"Planilha não encontrada: {caminho}")
@@ -149,7 +161,7 @@ def ler_planilha(caminho: Path) -> list[Linha]:
         if anterior != numero:
             raise ErroUso(f"As linhas {anterior} e {numero} usam o mesmo identificador: {nome}")
         campos = tuple((coluna, valor) for coluna, valor in zip(cabecalho, registro, strict=False) if valor)
-        linhas.append(Linha(nome, numero, campos))
+        linhas.append(Linha(nome, numero, campos, tuple(cabecalho)))
     return linhas
 
 
@@ -171,9 +183,31 @@ def localizar_agy() -> list[str]:
     return [caminho]
 
 
+def preencher_contexto(contexto: str, linha: Linha) -> str:
+    colunas = {coluna.casefold() for coluna in linha.colunas}
+    valores = {coluna.casefold(): valor for coluna, valor in linha.campos}
+
+    def substituir(campo: re.Match[str]) -> str:
+        escape, conteudo = campo.groups()
+        if escape:
+            return campo[0][1:]
+        coluna = conteudo.strip().casefold()
+        if coluna in colunas:
+            return valores.get(coluna, "")
+        coluna, _, formato = (parte.strip() for parte in coluna.rpartition(":"))
+        if coluna in colunas and formato == FORMATO_ARQUIVO:
+            return nome_arquivo(valores.get(coluna, ""), linha)
+        raise ErroUso(
+            f"O campo {campo[0]} do contexto não corresponde a nenhuma coluna. Colunas: {', '.join(linha.colunas)}. "
+            f"Para manter o texto literal, escreva \\{campo[0]}"
+        )
+
+    return CAMPO_CONTEXTO.sub(substituir, contexto)
+
+
 def montar_prompt(contexto: str, linha: Linha) -> str:
     dados = "\n".join(f"{coluna}: {valor}" for coluna, valor in linha.campos)
-    return f"{contexto}\n\n---\n\nDados do item:\n{dados}"
+    return f"{preencher_contexto(contexto, linha)}\n\n---\n\nDados do item:\n{dados}"
 
 
 def excede_limite(comando: tuple[str, ...]) -> bool:
@@ -209,10 +243,13 @@ def encerrar_arvore(processo: subprocess.Popen[bytes]) -> None:
 
 
 class Execucao:
-    def __init__(self, raiz: Path, tempo_limite: int, tentativas: int) -> None:
+    def __init__(
+        self, raiz: Path, tempo_limite: int, tentativas: int, exigir_arquivo: str | None = None
+    ) -> None:
         self.raiz = raiz
         self.tempo_limite = tempo_limite
         self.tentativas = tentativas
+        self.exigir_arquivo = exigir_arquivo
         self.parar = threading.Event()
         self.abortar = threading.Event()
 
@@ -223,12 +260,23 @@ class Execucao:
     def pasta(self, tarefa: Tarefa) -> Path:
         return self.raiz / "linhas" / tarefa.nome
 
+    def atende_exigencia(self, arquivos: Path) -> bool:
+        if self.exigir_arquivo is None:
+            return True
+        padrao = self.exigir_arquivo.casefold()
+        return any(
+            fnmatch(caminho.name.casefold(), padrao) and caminho.is_file() and caminho.stat().st_size
+            for caminho in arquivos.rglob("*")
+        )
+
     def pendentes(self, tarefas: list[Tarefa]) -> list[Tarefa]:
         def concluida(tarefa: Tarefa) -> bool:
+            pasta = self.pasta(tarefa)
             try:
-                return (self.pasta(tarefa) / MARCADOR).read_text(encoding="utf-8") == tarefa.assinatura
+                assinatura = (pasta / MARCADOR).read_text(encoding="utf-8")
             except FileNotFoundError:
                 return False
+            return assinatura == tarefa.assinatura and self.atende_exigencia(pasta / "arquivos")
 
         return [tarefa for tarefa in tarefas if not concluida(tarefa)]
 
@@ -272,7 +320,8 @@ class Execucao:
         if self.abortar.is_set():
             return ERRO, "interrompida"
         vazia = not resposta and not any(arquivos.iterdir())
-        if codigo == 0 and not vazia:
+        atende = self.atende_exigencia(arquivos)
+        if codigo == 0 and not vazia and atende:
             (pasta / "resposta.txt").write_text(resposta + "\n", encoding="utf-8")
             if diagnostico:
                 (pasta / "avisos.txt").write_text(diagnostico + "\n", encoding="utf-8")
@@ -281,7 +330,10 @@ class Execucao:
         if codigo is None:
             motivo = "o agy não encerrou dentro do tempo limite"
         elif codigo == 0:
-            motivo = "o agy terminou sem resposta e sem arquivos"
+            motivo = (
+                "o agy terminou sem resposta e sem arquivos" if atende
+                else f"o agy terminou sem criar arquivo no padrão {self.exigir_arquivo}"
+            )
         else:
             motivo = f"o agy saiu com código {codigo}"
         detalhes = "\n".join(parte for parte in (motivo, diagnostico, resposta) if parte)
@@ -392,6 +444,9 @@ def criar_analisador() -> argparse.ArgumentParser:
     analisador.add_argument(
         "--max-falhas", type=inteiro_minimo(0), default=5, help="linhas com erro em sequência até parar; 0 desativa"
     )
+    analisador.add_argument(
+        "--exigir-arquivo", metavar="PADRAO", help='trata como erro a linha sem arquivo no padrão; exemplo: "*.png"'
+    )
     analisador.add_argument("--limite", type=inteiro_minimo(1), help="máximo de linhas pendentes nesta execução")
     analisador.add_argument("--simular", action="store_true", help="mostra os prompts sem chamar o agy")
     return analisador
@@ -409,7 +464,8 @@ def principal(argumentos: list[str]) -> int:
             montar_tarefa(agy, contexto, linha, opcoes.modelo, opcoes.tempo_limite, extras) for linha in linhas
         ]
         execucao = Execucao(
-            (opcoes.saida / opcoes.planilha.stem).resolve(), opcoes.tempo_limite, opcoes.tentativas
+            (opcoes.saida / opcoes.planilha.stem).resolve(), opcoes.tempo_limite, opcoes.tentativas,
+            opcoes.exigir_arquivo,
         )
         pendentes = execucao.pendentes(tarefas)
         print(f"Linhas: {len(tarefas)} | já concluídas: {len(tarefas) - len(pendentes)}")
