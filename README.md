@@ -55,6 +55,27 @@ Repetir o mesmo comando continua de onde parou. São executadas novamente as lin
 
 A situação `concluida_com_aviso` indica que o `agy` terminou, mas emitiu algum diagnóstico, como uma ferramenta negada por falta de permissão. Essas linhas não são refeitas automaticamente; confira o `avisos.txt`.
 
+## Reunir os artefatos
+
+Depois de executar a planilha, abra o menu interativo:
+
+```
+python artefatos.py
+```
+
+1. **Juntar todos os arquivos gerados em uma pasta:** copia o conteúdo de todas as pastas `arquivos/`. Se dois arquivos tiverem o mesmo nome, ambos recebem o `id` da linha no início.
+2. **Juntar todas as respostas de texto:** cria um arquivo único e uma cópia por linha.
+
+```
+reunidos/<planilha>/
+  arquivos/                     todos os arquivos gerados
+  textos/
+    todas_as_respostas.txt      respostas em sequência, identificadas pela linha
+    por_linha/<id>.txt          uma resposta por arquivo
+```
+
+Os originais em `saida/` não são alterados. Entram somente as linhas concluídas, e o menu avisa quais ficaram sem arquivos ou sem texto. Se a pasta de destino já existir, ela é refeita do zero após confirmação. Use `--saida` e `--destino` para outras pastas.
+
 ## Opções
 
 | Opção | Padrão | Função |

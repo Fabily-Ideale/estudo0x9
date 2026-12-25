@@ -3,6 +3,7 @@
 .venv/
 __pycache__/
 /saida/
+/reunidos/
 /contexto*.md
 !/contexto.exemplo.md
 /*.csv
