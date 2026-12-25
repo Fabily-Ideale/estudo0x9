@@ -22,6 +22,15 @@ if "acao: falhar" in dados or ("acao: instavel" in dados and chamadas == 1):
     Path("parcial.bin").write_bytes(b"\x00")
     print("error: falha simulada", file=sys.stderr)
     sys.exit(1)
+if "acao: cota" in dados:
+    print("error: Individual quota reached. Resets in 3h58m1s.", file=sys.stderr)
+    sys.exit(3)
+if "acao: imagem_sem_cota" in dados:
+    print('RESOURCE_EXHAUSTED (HTTP 429): "Your quota will reset after 2h15m25s."')
+    sys.exit(0)
+if "acao: limite_curto" in dados and chamadas == 1:
+    print("error: RESOURCE_EXHAUSTED (code 429): quota will reset after 2s.", file=sys.stderr)
+    sys.exit(1)
 if "acao: vazio" in dados:
     sys.exit(0)
 if "acao: aviso" in dados:

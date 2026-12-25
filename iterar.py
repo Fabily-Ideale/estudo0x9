@@ -14,11 +14,13 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import zipfile
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from fnmatch import fnmatch
 from itertools import islice
 from pathlib import Path
 
@@ -29,6 +31,13 @@ ERRO = "erro"
 MARCADOR = "assinatura.txt"
 AMOSTRA_DELIMITADOR = 50
 DELIMITADORES = (",", ";", "\t")
+CAMPO_CONTEXTO = re.compile(r"(\\?)\{\{([^{}\n]+)\}\}")
+FORMATO_ARQUIVO = "arquivo"
+COTA_INDIVIDUAL = re.compile(r"individual quota reached", re.IGNORECASE)
+CAPACIDADE_ESGOTADA = re.compile(r"resource_exhausted|exhausted your capacity", re.IGNORECASE)
+RENOVACAO_COTA = re.compile(r"(?:reset|renova)\w*\D{0,30}?((?:\d+[dhms])+)", re.IGNORECASE)
+UNIDADES_TEMPO = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}
+ESPERA_CURTA_COTA = timedelta(minutes=1)
 NOMES_RESERVADOS = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)", re.IGNORECASE)
 LIMITE_COMANDO_WINDOWS = 32_766
 LIMITE_ARGUMENTO_POSIX = 131_071
@@ -46,6 +55,7 @@ class Linha:
     nome: str
     numero: int
     campos: tuple[tuple[str, str], ...]
+    colunas: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -62,6 +72,7 @@ class Resultado:
     situacao: str
     segundos: float
     mensagem: str
+    cota: str
 
 
 def texto_celula(valor: object) -> str:
@@ -119,6 +130,13 @@ def nome_pasta(identificador: str, numero: int) -> str:
     return f"id_{nome}" if NOMES_RESERVADOS.fullmatch(nome) else nome
 
 
+def nome_arquivo(texto: str, linha: Linha) -> str:
+    decomposto = unicodedata.normalize("NFKD", texto.casefold())
+    sem_acentos = "".join(letra for letra in decomposto if not unicodedata.combining(letra))
+    nome = re.sub(r"[\W_]+", "_", sem_acentos).strip("_")[:80].rstrip("_") or linha.nome
+    return f"arquivo_{nome}" if NOMES_RESERVADOS.fullmatch(nome) else nome
+
+
 def ler_planilha(caminho: Path) -> list[Linha]:
     if not caminho.is_file():
         raise ErroUso(f"Planilha não encontrada: {caminho}")
@@ -149,7 +167,7 @@ def ler_planilha(caminho: Path) -> list[Linha]:
         if anterior != numero:
             raise ErroUso(f"As linhas {anterior} e {numero} usam o mesmo identificador: {nome}")
         campos = tuple((coluna, valor) for coluna, valor in zip(cabecalho, registro, strict=False) if valor)
-        linhas.append(Linha(nome, numero, campos))
+        linhas.append(Linha(nome, numero, campos, tuple(cabecalho)))
     return linhas
 
 
@@ -171,9 +189,31 @@ def localizar_agy() -> list[str]:
     return [caminho]
 
 
+def preencher_contexto(contexto: str, linha: Linha) -> str:
+    colunas = {coluna.casefold() for coluna in linha.colunas}
+    valores = {coluna.casefold(): valor for coluna, valor in linha.campos}
+
+    def substituir(campo: re.Match[str]) -> str:
+        escape, conteudo = campo.groups()
+        if escape:
+            return campo[0][1:]
+        coluna = conteudo.strip().casefold()
+        if coluna in colunas:
+            return valores.get(coluna, "")
+        coluna, _, formato = (parte.strip() for parte in coluna.rpartition(":"))
+        if coluna in colunas and formato == FORMATO_ARQUIVO:
+            return nome_arquivo(valores.get(coluna, ""), linha)
+        raise ErroUso(
+            f"O campo {campo[0]} do contexto não corresponde a nenhuma coluna. Colunas: {', '.join(linha.colunas)}. "
+            f"Para manter o texto literal, escreva \\{campo[0]}"
+        )
+
+    return CAMPO_CONTEXTO.sub(substituir, contexto)
+
+
 def montar_prompt(contexto: str, linha: Linha) -> str:
     dados = "\n".join(f"{coluna}: {valor}" for coluna, valor in linha.campos)
-    return f"{contexto}\n\n---\n\nDados do item:\n{dados}"
+    return f"{preencher_contexto(contexto, linha)}\n\n---\n\nDados do item:\n{dados}"
 
 
 def excede_limite(comando: tuple[str, ...]) -> bool:
@@ -196,6 +236,20 @@ def montar_tarefa(
     return Tarefa(linha.nome, prompt, comando, assinatura)
 
 
+def aviso_cota(mensagem: str) -> str:
+    individual = COTA_INDIVIDUAL.search(mensagem)
+    if not individual and not CAPACIDADE_ESGOTADA.search(mensagem):
+        return ""
+    renovacao = RENOVACAO_COTA.search(mensagem)
+    if renovacao is None:
+        return "Cota esgotada" if individual else ""
+    partes = re.findall(r"(\d+)([dhms])", renovacao[1].lower())
+    espera = timedelta(**{UNIDADES_TEMPO[unidade]: int(valor) for valor, unidade in partes})
+    if not individual and espera < ESPERA_CURTA_COTA:
+        return ""
+    return f"Cota esgotada; renovação em {renovacao[1]}, por volta de {datetime.now() + espera:%d/%m %H:%M}"
+
+
 def encerrar_arvore(processo: subprocess.Popen[bytes]) -> None:
     if os.name == "nt":
         subprocess.run(
@@ -209,10 +263,13 @@ def encerrar_arvore(processo: subprocess.Popen[bytes]) -> None:
 
 
 class Execucao:
-    def __init__(self, raiz: Path, tempo_limite: int, tentativas: int) -> None:
+    def __init__(
+        self, raiz: Path, tempo_limite: int, tentativas: int, exigir_arquivo: str | None = None
+    ) -> None:
         self.raiz = raiz
         self.tempo_limite = tempo_limite
         self.tentativas = tentativas
+        self.exigir_arquivo = exigir_arquivo
         self.parar = threading.Event()
         self.abortar = threading.Event()
 
@@ -223,12 +280,23 @@ class Execucao:
     def pasta(self, tarefa: Tarefa) -> Path:
         return self.raiz / "linhas" / tarefa.nome
 
+    def atende_exigencia(self, arquivos: Path) -> bool:
+        if self.exigir_arquivo is None:
+            return True
+        padrao = self.exigir_arquivo.casefold()
+        return any(
+            fnmatch(caminho.name.casefold(), padrao) and caminho.is_file() and caminho.stat().st_size
+            for caminho in arquivos.rglob("*")
+        )
+
     def pendentes(self, tarefas: list[Tarefa]) -> list[Tarefa]:
         def concluida(tarefa: Tarefa) -> bool:
+            pasta = self.pasta(tarefa)
             try:
-                return (self.pasta(tarefa) / MARCADOR).read_text(encoding="utf-8") == tarefa.assinatura
+                assinatura = (pasta / MARCADOR).read_text(encoding="utf-8")
             except FileNotFoundError:
                 return False
+            return assinatura == tarefa.assinatura and self.atende_exigencia(pasta / "arquivos")
 
         return [tarefa for tarefa in tarefas if not concluida(tarefa)]
 
@@ -272,7 +340,8 @@ class Execucao:
         if self.abortar.is_set():
             return ERRO, "interrompida"
         vazia = not resposta and not any(arquivos.iterdir())
-        if codigo == 0 and not vazia:
+        atende = self.atende_exigencia(arquivos)
+        if codigo == 0 and not vazia and atende:
             (pasta / "resposta.txt").write_text(resposta + "\n", encoding="utf-8")
             if diagnostico:
                 (pasta / "avisos.txt").write_text(diagnostico + "\n", encoding="utf-8")
@@ -281,7 +350,10 @@ class Execucao:
         if codigo is None:
             motivo = "o agy não encerrou dentro do tempo limite"
         elif codigo == 0:
-            motivo = "o agy terminou sem resposta e sem arquivos"
+            motivo = (
+                "o agy terminou sem resposta e sem arquivos" if atende
+                else f"o agy terminou sem criar arquivo no padrão {self.exigir_arquivo}"
+            )
         else:
             motivo = f"o agy saiu com código {codigo}"
         detalhes = "\n".join(parte for parte in (motivo, diagnostico, resposta) if parte)
@@ -290,7 +362,7 @@ class Execucao:
 
     def processar(self, tarefa: Tarefa) -> Resultado | None:
         inicio = time.monotonic()
-        situacao, mensagem = ERRO, ""
+        situacao, mensagem, cota = ERRO, "", ""
         for tentativa in range(self.tentativas):
             if tentativa:
                 self.parar.wait(ESPERA_INICIAL * 2 ** (tentativa - 1) * random.uniform(1, 1.5))
@@ -304,16 +376,21 @@ class Execucao:
                 situacao, mensagem = ERRO, str(erro)
             if situacao != ERRO:
                 break
+            cota = aviso_cota(mensagem)
+            if cota:
+                self.parar.set()
+                break
         if situacao == ERRO and self.abortar.is_set():
             return None
         resumo = " ".join(mensagem.split())[:300]
-        return Resultado(tarefa, situacao, round(time.monotonic() - inicio, 1), resumo)
+        return Resultado(tarefa, situacao, round(time.monotonic() - inicio, 1), resumo, cota)
 
     def executar(self, tarefas: list[Tarefa], paralelo: int, max_falhas: int) -> int:
         self.raiz.mkdir(parents=True, exist_ok=True)
         novo = not self.caminho_controle.exists() or not self.caminho_controle.stat().st_size
         contagem = dict.fromkeys((CONCLUIDA, CONCLUIDA_COM_AVISO, ERRO), 0)
         falhas_seguidas = 0
+        cota = ""
         interrompida = False
         with self.caminho_controle.open("a", encoding="utf-8-sig" if novo else "utf-8", newline="") as arquivo:
             controle = csv.writer(arquivo)
@@ -340,6 +417,9 @@ class Execucao:
                             f"({resultado.segundos}s){detalhe}",
                             flush=True,
                         )
+                        if resultado.cota and not cota:
+                            cota = resultado.cota
+                            print("Cota esgotada; aguardando chamadas ativas.", file=sys.stderr)
                         falhas_seguidas = falhas_seguidas + 1 if resultado.situacao == ERRO else 0
                         if max_falhas and falhas_seguidas >= max_falhas and not self.parar.is_set():
                             print(
@@ -360,6 +440,8 @@ class Execucao:
             f"erros: {contagem[ERRO]} | não executadas: {restantes}"
         )
         print(f"Resultados em: {self.raiz}")
+        if cota:
+            print(f"{cota}. Depois disso, rode o mesmo comando para continuar.")
         if interrompida:
             return 130
         return 1 if contagem[ERRO] or restantes else 0
@@ -392,6 +474,9 @@ def criar_analisador() -> argparse.ArgumentParser:
     analisador.add_argument(
         "--max-falhas", type=inteiro_minimo(0), default=5, help="linhas com erro em sequência até parar; 0 desativa"
     )
+    analisador.add_argument(
+        "--exigir-arquivo", metavar="PADRAO", help='trata como erro a linha sem arquivo no padrão; exemplo: "*.png"'
+    )
     analisador.add_argument("--limite", type=inteiro_minimo(1), help="máximo de linhas pendentes nesta execução")
     analisador.add_argument("--simular", action="store_true", help="mostra os prompts sem chamar o agy")
     return analisador
@@ -409,7 +494,8 @@ def principal(argumentos: list[str]) -> int:
             montar_tarefa(agy, contexto, linha, opcoes.modelo, opcoes.tempo_limite, extras) for linha in linhas
         ]
         execucao = Execucao(
-            (opcoes.saida / opcoes.planilha.stem).resolve(), opcoes.tempo_limite, opcoes.tentativas
+            (opcoes.saida / opcoes.planilha.stem).resolve(), opcoes.tempo_limite, opcoes.tentativas,
+            opcoes.exigir_arquivo,
         )
         pendentes = execucao.pendentes(tarefas)
         print(f"Linhas: {len(tarefas)} | já concluídas: {len(tarefas) - len(pendentes)}")
