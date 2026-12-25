@@ -166,6 +166,47 @@ class TesteExigencia(CasoBase):
         self.assertTrue((anterior / "resposta.txt").is_file())
 
 
+class TesteCota(CasoBase):
+    def test_reconhece_mensagens(self) -> None:
+        for mensagem, renovacao in (
+            ("Individual quota reached. Please upgrade your subscription. Resets in 3h58m1s. AGY_ERROR", "3h58m1s"),
+            ("You have exhausted your capacity on this model. Your quota will reset after 2h15m25s.", "2h15m25s"),
+            ("RESOURCE_EXHAUSTED / HTTP 429, com previsão de renovação da cota em ~2h20m", "2h20m"),
+        ):
+            with self.subTest(mensagem=mensagem):
+                self.assertIn(f"renovação em {renovacao}, por volta de", iterar.aviso_cota(mensagem))
+        self.assertEqual(iterar.aviso_cota("Individual quota reached."), "Cota esgotada")
+        for mensagem in ("", "falha de rede", "RESOURCE_EXHAUSTED (code 429)", "RESOURCE_EXHAUSTED: resets in 30s"):
+            with self.subTest(mensagem=mensagem):
+                self.assertEqual(iterar.aviso_cota(mensagem), "")
+
+    def test_para_na_primeira_linha_sem_repetir(self) -> None:
+        self.escrever("id,acao\n" + "".join(f"i{n},cota\n" for n in range(8)))
+        codigo, tela, _ = self.rodar("--paralelo", "1")
+        self.assertEqual(codigo, 1)
+        self.assertEqual(self.chamadas(), 1)
+        self.assertIn("renovação em 3h58m1s", tela)
+        self.assertIn("não executadas: 7", tela)
+        self.assertEqual([registro["situacao"] for registro in self.controle()], ["erro"])
+
+    def test_preserva_chamada_em_andamento(self) -> None:
+        self.escrever("id,acao\na,demorado\nb,cota\nc,ok\n")
+        self.rodar("--paralelo", "2")
+        situacoes = {registro["linha"]: registro["situacao"] for registro in self.controle()}
+        self.assertEqual(situacoes, {"a": "concluida", "b": "erro"})
+
+    def test_detecta_cota_relatada_na_resposta(self) -> None:
+        self.escrever("id,acao\na,imagem_sem_cota\nb,arquivo\n")
+        codigo, tela, _ = self.rodar("--paralelo", "1", "--exigir-arquivo", "*.bin")
+        self.assertEqual((codigo, self.chamadas()), (1, 1))
+        self.assertIn("renovação em 2h15m25s", tela)
+
+    def test_limite_curto_e_repetido(self) -> None:
+        self.escrever("id,acao\na,limite_curto\n")
+        self.assertEqual(self.rodar()[0], 0)
+        self.assertEqual(self.chamadas(), 2)
+
+
 class TesteExecucao(CasoBase):
     def test_grava_resposta_e_retoma_sem_repetir(self) -> None:
         self.escrever('id,texto\na,"ação ""x"" 100% & <y>"\nb,dois\n')

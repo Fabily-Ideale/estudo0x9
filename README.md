@@ -130,6 +130,8 @@ Medição com 6 chamadas curtas, `agy` 1.5.32, em um computador com 4 CPUs lógi
 | 3 | 11,8 s | 5,7 s |
 | 6 | 9,6 s | 7,1 s |
 
+Quando o `agy` informa que a cota acabou, o programa para de iniciar linhas, aguarda as chamadas ativas e mostra a previsão de renovação. Limites que se renovam em menos de um minuto passam pelas novas tentativas normais. Em tarefas de imagem, a falta de cota pode aparecer apenas no texto da resposta; use `--exigir-arquivo` para que ela seja reconhecida.
+
 O paralelismo reduz o tempo, não o consumo. Mesmo um prompt mínimo usou cerca de 10 mil tokens de entrada por chamada. Consulte a cota com `agy usage` e use `--paralelo 1` se houver erros de limite de taxa.
 
 ## Segurança

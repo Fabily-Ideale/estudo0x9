@@ -19,7 +19,7 @@ import zipfile
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from fnmatch import fnmatch
 from itertools import islice
 from pathlib import Path
@@ -33,6 +33,11 @@ AMOSTRA_DELIMITADOR = 50
 DELIMITADORES = (",", ";", "\t")
 CAMPO_CONTEXTO = re.compile(r"(\\?)\{\{([^{}\n]+)\}\}")
 FORMATO_ARQUIVO = "arquivo"
+COTA_INDIVIDUAL = re.compile(r"individual quota reached", re.IGNORECASE)
+CAPACIDADE_ESGOTADA = re.compile(r"resource_exhausted|exhausted your capacity", re.IGNORECASE)
+RENOVACAO_COTA = re.compile(r"(?:reset|renova)\w*\D{0,30}?((?:\d+[dhms])+)", re.IGNORECASE)
+UNIDADES_TEMPO = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}
+ESPERA_CURTA_COTA = timedelta(minutes=1)
 NOMES_RESERVADOS = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)", re.IGNORECASE)
 LIMITE_COMANDO_WINDOWS = 32_766
 LIMITE_ARGUMENTO_POSIX = 131_071
@@ -67,6 +72,7 @@ class Resultado:
     situacao: str
     segundos: float
     mensagem: str
+    cota: str
 
 
 def texto_celula(valor: object) -> str:
@@ -230,6 +236,20 @@ def montar_tarefa(
     return Tarefa(linha.nome, prompt, comando, assinatura)
 
 
+def aviso_cota(mensagem: str) -> str:
+    individual = COTA_INDIVIDUAL.search(mensagem)
+    if not individual and not CAPACIDADE_ESGOTADA.search(mensagem):
+        return ""
+    renovacao = RENOVACAO_COTA.search(mensagem)
+    if renovacao is None:
+        return "Cota esgotada" if individual else ""
+    partes = re.findall(r"(\d+)([dhms])", renovacao[1].lower())
+    espera = timedelta(**{UNIDADES_TEMPO[unidade]: int(valor) for valor, unidade in partes})
+    if not individual and espera < ESPERA_CURTA_COTA:
+        return ""
+    return f"Cota esgotada; renovação em {renovacao[1]}, por volta de {datetime.now() + espera:%d/%m %H:%M}"
+
+
 def encerrar_arvore(processo: subprocess.Popen[bytes]) -> None:
     if os.name == "nt":
         subprocess.run(
@@ -342,7 +362,7 @@ class Execucao:
 
     def processar(self, tarefa: Tarefa) -> Resultado | None:
         inicio = time.monotonic()
-        situacao, mensagem = ERRO, ""
+        situacao, mensagem, cota = ERRO, "", ""
         for tentativa in range(self.tentativas):
             if tentativa:
                 self.parar.wait(ESPERA_INICIAL * 2 ** (tentativa - 1) * random.uniform(1, 1.5))
@@ -356,16 +376,21 @@ class Execucao:
                 situacao, mensagem = ERRO, str(erro)
             if situacao != ERRO:
                 break
+            cota = aviso_cota(mensagem)
+            if cota:
+                self.parar.set()
+                break
         if situacao == ERRO and self.abortar.is_set():
             return None
         resumo = " ".join(mensagem.split())[:300]
-        return Resultado(tarefa, situacao, round(time.monotonic() - inicio, 1), resumo)
+        return Resultado(tarefa, situacao, round(time.monotonic() - inicio, 1), resumo, cota)
 
     def executar(self, tarefas: list[Tarefa], paralelo: int, max_falhas: int) -> int:
         self.raiz.mkdir(parents=True, exist_ok=True)
         novo = not self.caminho_controle.exists() or not self.caminho_controle.stat().st_size
         contagem = dict.fromkeys((CONCLUIDA, CONCLUIDA_COM_AVISO, ERRO), 0)
         falhas_seguidas = 0
+        cota = ""
         interrompida = False
         with self.caminho_controle.open("a", encoding="utf-8-sig" if novo else "utf-8", newline="") as arquivo:
             controle = csv.writer(arquivo)
@@ -392,6 +417,9 @@ class Execucao:
                             f"({resultado.segundos}s){detalhe}",
                             flush=True,
                         )
+                        if resultado.cota and not cota:
+                            cota = resultado.cota
+                            print("Cota esgotada; aguardando chamadas ativas.", file=sys.stderr)
                         falhas_seguidas = falhas_seguidas + 1 if resultado.situacao == ERRO else 0
                         if max_falhas and falhas_seguidas >= max_falhas and not self.parar.is_set():
                             print(
@@ -412,6 +440,8 @@ class Execucao:
             f"erros: {contagem[ERRO]} | não executadas: {restantes}"
         )
         print(f"Resultados em: {self.raiz}")
+        if cota:
+            print(f"{cota}. Depois disso, rode o mesmo comando para continuar.")
         if interrompida:
             return 130
         return 1 if contagem[ERRO] or restantes else 0
